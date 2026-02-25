@@ -58,13 +58,36 @@ if ! command -v docker &>/dev/null; then
   exit 1
 fi
 
+# ---------- Prepare source tarball ----------
+# We tar the source first and use ADD in the Dockerfile to avoid
+# Docker COPY file corruption issues on Apple Silicon.
+
+echo "==> Creating source tarball for Docker context..."
+mkdir -p "$OUTPUT_DIR"
+
+SOURCE_TAR="$REPO_ROOT/source.tar.gz"
+tar czf "$SOURCE_TAR" \
+  --exclude='.git' \
+  --exclude='build' \
+  --exclude='.gradle' \
+  --exclude='client/target' \
+  --exclude='source.tar.gz' \
+  -C "$REPO_ROOT" .
+
+echo "    Source tarball: $(du -h "$SOURCE_TAR" | awk '{print $1}')"
+
+cleanup_source_tar() {
+  rm -f "$SOURCE_TAR"
+}
+trap cleanup_source_tar EXIT
+
 # ---------- Build Docker image ----------
 
 echo "==> Building Docker image (this will take a while)..."
-mkdir -p "$OUTPUT_DIR"
 
 docker build \
   -f "$REPO_ROOT/Dockerfile.native-build" \
+  --platform linux/amd64 \
   --build-arg "VERSION=$VERSION" \
   -t signal-cli-native-build \
   "$REPO_ROOT"
@@ -72,7 +95,7 @@ docker build \
 # ---------- Extract tarball ----------
 
 echo "==> Extracting tarball from container..."
-docker run --rm -v "$OUTPUT_DIR:/output" signal-cli-native-build
+docker run --rm --platform linux/amd64 -v "$OUTPUT_DIR:/output" signal-cli-native-build
 
 if [ ! -f "$OUTPUT_DIR/signal-cli-native.tar.gz" ]; then
   echo "ERROR: Tarball not found in $OUTPUT_DIR"

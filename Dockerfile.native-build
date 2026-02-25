@@ -13,12 +13,13 @@
 FROM ghcr.io/graalvm/graalvm-community:25 AS builder
 
 # Install build utilities required by Gradle and native-image
-RUN microdnf install -y findutils tar gzip && microdnf clean all
+RUN microdnf install -y findutils tar gzip git && microdnf clean all
 
 WORKDIR /build
 
-# Copy the full source tree
-COPY . .
+# Copy source as a tarball to avoid Docker COPY corruption on Apple Silicon
+COPY source.tar.gz /tmp/source.tar.gz
+RUN tar xzf /tmp/source.tar.gz -C /build --strip-components=0 && rm /tmp/source.tar.gz
 
 # Build the Java distribution first
 RUN ./gradlew installDist --no-daemon
