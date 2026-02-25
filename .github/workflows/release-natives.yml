@@ -1,0 +1,453 @@
+name: Build & Release Native Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag (e.g., v0.13.24). Defaults to build.gradle.kts version."
+        required: false
+        default: ""
+      skip_arm64:
+        description: "Skip macOS arm64 build"
+        type: boolean
+        default: false
+      skip_x64:
+        description: "Skip macOS x64 build"
+        type: boolean
+        default: false
+      skip_linux:
+        description: "Skip Linux x64 build"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-natives-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Determine version from input or build.gradle.kts
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' build.gradle.kts | head -1)
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION, Tag: v$VERSION"
+
+  # ─── macOS arm64 ───────────────────────────────────────────────
+  build-libsignal-arm64:
+    if: ${{ !inputs.skip_arm64 }}
+    needs: prepare
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Build installDist to resolve dependencies
+        run: ./gradlew installDist --no-daemon
+
+      - name: Determine libsignal version
+        id: libsignal-version
+        run: |
+          LIBSIGNAL_JAR=$(ls build/install/signal-cli/lib/libsignal-client-*.jar 2>/dev/null | head -1)
+          if [ -z "$LIBSIGNAL_JAR" ]; then
+            echo "ERROR: Could not find libsignal-client jar"
+            ls build/install/signal-cli/lib/ | grep -i signal
+            exit 1
+          fi
+          LIBSIGNAL_VERSION=$(basename "$LIBSIGNAL_JAR" | sed 's/libsignal-client-//; s/\.jar//')
+          echo "version=$LIBSIGNAL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected libsignal-client version: $LIBSIGNAL_VERSION"
+
+      - name: Install build dependencies
+        run: brew install cmake protobuf cbindgen
+
+      - name: Clone libsignal
+        env:
+          LIBSIGNAL_VERSION: ${{ steps.libsignal-version.outputs.version }}
+        run: |
+          git clone --depth 1 --branch "v$LIBSIGNAL_VERSION" \
+            https://github.com/signalapp/libsignal.git /tmp/libsignal || \
+          git clone --depth 1 --branch "$LIBSIGNAL_VERSION" \
+            https://github.com/signalapp/libsignal.git /tmp/libsignal
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup &>/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            source "$HOME/.cargo/env"
+          fi
+          cd /tmp/libsignal
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin
+
+      - name: Build libsignal JNI (aarch64)
+        run: |
+          cd /tmp/libsignal
+          if [ -f java/build_jni.sh ]; then
+            cd java
+            export CARGO_BUILD_TARGET=aarch64-apple-darwin
+            bash build_jni.sh desktop || {
+              cd /tmp/libsignal
+              cargo build -p libsignal-jni --release --target aarch64-apple-darwin
+            }
+            cd /tmp/libsignal
+          else
+            cargo build -p libsignal-jni --release --target aarch64-apple-darwin
+          fi
+
+          DYLIB=""
+          for candidate in \
+            "java/client/src/main/resources/libsignal_jni_aarch64.dylib" \
+            "target/aarch64-apple-darwin/release/libsignal_jni.dylib"; do
+            if [ -f "$candidate" ]; then
+              DYLIB="$candidate"
+              break
+            fi
+          done
+          [ -n "$DYLIB" ] || { echo "ERROR: dylib not found"; exit 1; }
+
+          mkdir -p /tmp/libsignal-output
+          cp "$DYLIB" /tmp/libsignal-output/libsignal_jni_aarch64.dylib
+
+      - name: Upload libsignal arm64 dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: libsignal-jni-macos-arm64
+          path: /tmp/libsignal-output/libsignal_jni_aarch64.dylib
+          if-no-files-found: error
+          retention-days: 5
+
+  build-native-arm64:
+    if: ${{ !inputs.skip_arm64 }}
+    needs: [prepare, build-libsignal-arm64]
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up GraalVM
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: "21"
+          distribution: "graalvm"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download libsignal arm64 dylib
+        uses: actions/download-artifact@v4
+        with:
+          name: libsignal-jni-macos-arm64
+          path: /tmp/libsignal-arm64
+
+      - name: Build installDist and patch jar
+        run: |
+          ./gradlew installDist --no-daemon
+
+          LIBSIGNAL_JAR=$(ls build/install/signal-cli/lib/libsignal-client-*.jar | head -1)
+          ARM64_DYLIB="/tmp/libsignal-arm64/libsignal_jni_aarch64.dylib"
+
+          for name in libsignal_jni_amd64.dylib libsignal_jni.dylib; do
+            zip -d "$LIBSIGNAL_JAR" "$name" 2>/dev/null || true
+          done
+
+          cp "$ARM64_DYLIB" /tmp/libsignal_jni_aarch64.dylib
+          (cd /tmp && jar uf "$GITHUB_WORKSPACE/$LIBSIGNAL_JAR" libsignal_jni_aarch64.dylib)
+
+      - name: Patch GraalVM resource config
+        run: |
+          python3 << 'PYEOF'
+          import json, os
+
+          # Patch reachability-metadata.json if it exists
+          metadata_path = "src/main/resources/META-INF/native-image/org.asamk/signal-cli/reachability-metadata.json"
+          if os.path.exists(metadata_path):
+              with open(metadata_path) as f:
+                  config = json.load(f)
+              macos_patterns = [
+                  {"glob": "libsignal_jni_aarch64.dylib"},
+                  {"glob": "libsignal_jni_amd64.dylib"},
+                  {"glob": "libsignal_jni.dylib"},
+                  {"glob": "**/libsqlitejdbc.dylib"},
+                  {"glob": "**/libjffi-1.2.dylib"},
+              ]
+              resources = config.get("resources", [])
+              existing = {e.get("glob") for e in resources}
+              for p in macos_patterns:
+                  if p["glob"] not in existing:
+                      resources.append(p)
+              config["resources"] = resources
+              with open(metadata_path, "w") as f:
+                  json.dump(config, f, indent=2)
+
+          # Also patch legacy resource-config.json
+          legacy_path = "graalvm-config-dir/resource-config.json"
+          if os.path.exists(legacy_path):
+              with open(legacy_path) as f:
+                  config = json.load(f)
+              patterns = [
+                  {"pattern": "\\Qlibsignal_jni_aarch64.dylib\\E"},
+                  {"pattern": "\\Qlibsignal_jni_amd64.dylib\\E"},
+                  {"pattern": "\\Qlibsignal_jni.dylib\\E"},
+                  {"pattern": "\\Qlibsqlitejdbc.dylib\\E"},
+                  {"pattern": "\\Qlibjffi-1.2.dylib\\E"},
+              ]
+              resources = config.get("resources", {})
+              includes = resources.get("includes", [])
+              existing = {e.get("pattern") for e in includes}
+              for p in patterns:
+                  if p["pattern"] not in existing:
+                      includes.append(p)
+              resources["includes"] = includes
+              config["resources"] = resources
+              with open(legacy_path, "w") as f:
+                  json.dump(config, f, indent=2)
+          PYEOF
+
+      - name: Build native image
+        run: |
+          ./gradlew nativeCompile --no-daemon --info 2>&1 | tee /tmp/native-compile.log
+          file build/native/nativeCompile/signal-cli
+          ls -lh build/native/nativeCompile/signal-cli
+
+      - name: Smoke test
+        run: |
+          ./build/native/nativeCompile/signal-cli --version
+          ./build/native/nativeCompile/signal-cli --help || true
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p /tmp/package/bin
+          cp build/native/nativeCompile/signal-cli /tmp/package/bin/
+          find build/native/nativeCompile/ -name "*.dylib" -exec cp {} /tmp/package/bin/ \; 2>/dev/null || true
+
+          printf '{\n  "signal_cli_version": "%s",\n  "platform": "darwin",\n  "arch": "arm64",\n  "build_type": "graalvm-native",\n  "graalvm_version": "%s",\n  "build_date": "%s"\n}\n' \
+            "$VERSION" "$(native-image --version 2>&1 | head -1)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > /tmp/package/BUILD_INFO.json
+
+          tar czf "/tmp/signal-cli-${VERSION}-macOS-arm64-native.tar.gz" -C /tmp/package .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-cli-native-macos-arm64
+          path: /tmp/signal-cli-*-macOS-arm64-native.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-arm64
+          path: /tmp/native-compile.log
+          retention-days: 5
+
+  # ─── macOS x64 ─────────────────────────────────────────────────
+  build-native-x64:
+    if: ${{ !inputs.skip_x64 }}
+    needs: prepare
+    runs-on: macos-13
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up GraalVM
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: "21"
+          distribution: "graalvm"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build installDist
+        run: |
+          ./gradlew installDist --no-daemon
+          LIBSIGNAL_JAR=$(ls build/install/signal-cli/lib/libsignal-client-*.jar | head -1)
+          jar tf "$LIBSIGNAL_JAR" | grep -iE "signal_jni|libsignal_jni" || echo "WARNING: no native libs found"
+
+      - name: Patch GraalVM resource config
+        run: |
+          python3 << 'PYEOF'
+          import json, os
+
+          metadata_path = "src/main/resources/META-INF/native-image/org.asamk/signal-cli/reachability-metadata.json"
+          if os.path.exists(metadata_path):
+              with open(metadata_path) as f:
+                  config = json.load(f)
+              macos_patterns = [
+                  {"glob": "libsignal_jni_amd64.dylib"},
+                  {"glob": "libsignal_jni.dylib"},
+                  {"glob": "**/libsqlitejdbc.dylib"},
+                  {"glob": "**/libjffi-1.2.dylib"},
+              ]
+              resources = config.get("resources", [])
+              existing = {e.get("glob") for e in resources}
+              for p in macos_patterns:
+                  if p["glob"] not in existing:
+                      resources.append(p)
+              config["resources"] = resources
+              with open(metadata_path, "w") as f:
+                  json.dump(config, f, indent=2)
+
+          legacy_path = "graalvm-config-dir/resource-config.json"
+          if os.path.exists(legacy_path):
+              with open(legacy_path) as f:
+                  config = json.load(f)
+              patterns = [
+                  {"pattern": "\\Qlibsignal_jni_amd64.dylib\\E"},
+                  {"pattern": "\\Qlibsignal_jni.dylib\\E"},
+                  {"pattern": "\\Qlibsqlitejdbc.dylib\\E"},
+                  {"pattern": "\\Qlibjffi-1.2.dylib\\E"},
+              ]
+              resources = config.get("resources", {})
+              includes = resources.get("includes", [])
+              existing = {e.get("pattern") for e in includes}
+              for p in patterns:
+                  if p["pattern"] not in existing:
+                      includes.append(p)
+              resources["includes"] = includes
+              config["resources"] = resources
+              with open(legacy_path, "w") as f:
+                  json.dump(config, f, indent=2)
+          PYEOF
+
+      - name: Build native image
+        run: |
+          ./gradlew nativeCompile --no-daemon --info 2>&1 | tee /tmp/native-compile.log
+          file build/native/nativeCompile/signal-cli
+
+      - name: Smoke test
+        run: |
+          ./build/native/nativeCompile/signal-cli --version
+          ./build/native/nativeCompile/signal-cli --help || true
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p /tmp/package/bin
+          cp build/native/nativeCompile/signal-cli /tmp/package/bin/
+          find build/native/nativeCompile/ -name "*.dylib" -exec cp {} /tmp/package/bin/ \; 2>/dev/null || true
+
+          printf '{\n  "signal_cli_version": "%s",\n  "platform": "darwin",\n  "arch": "x64",\n  "build_type": "graalvm-native",\n  "graalvm_version": "%s",\n  "build_date": "%s"\n}\n' \
+            "$VERSION" "$(native-image --version 2>&1 | head -1)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > /tmp/package/BUILD_INFO.json
+
+          tar czf "/tmp/signal-cli-${VERSION}-macOS-x64-native.tar.gz" -C /tmp/package .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-cli-native-macos-x64
+          path: /tmp/signal-cli-*-macOS-x64-native.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-x64
+          path: /tmp/native-compile.log
+          retention-days: 5
+
+  # ─── Linux x64 ─────────────────────────────────────────────────
+  build-native-linux:
+    if: ${{ !inputs.skip_linux }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          distribution: "graalvm"
+          java-version: "25"
+          cache: "gradle"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build native image
+        run: ./gradlew nativeCompile --no-daemon
+
+      - name: Smoke test
+        run: |
+          ./build/native/nativeCompile/signal-cli --version
+          ./build/native/nativeCompile/signal-cli --help || true
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p /tmp/package/bin
+          cp build/native/nativeCompile/signal-cli /tmp/package/bin/
+
+          printf '{\n  "signal_cli_version": "%s",\n  "platform": "linux",\n  "arch": "x64",\n  "build_type": "graalvm-native",\n  "graalvm_version": "%s",\n  "build_date": "%s"\n}\n' \
+            "$VERSION" "$(native-image --version 2>&1 | head -1)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > /tmp/package/BUILD_INFO.json
+
+          tar czf "/tmp/signal-cli-${VERSION}-Linux-x64-native.tar.gz" -C /tmp/package .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-cli-native-linux-x64
+          path: /tmp/signal-cli-*-Linux-x64-native.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  # ─── Release ───────────────────────────────────────────────────
+  release:
+    needs: [prepare, build-native-arm64, build-native-x64, build-native-linux]
+    if: ${{ always() && (needs.build-native-arm64.result == 'success' || needs.build-native-x64.result == 'success' || needs.build-native-linux.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/artifacts
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p /tmp/release-assets
+          find /tmp/artifacts -name "*.tar.gz" -exec cp {} /tmp/release-assets/ \;
+          echo "=== Release assets ==="
+          ls -lh /tmp/release-assets/
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # Delete existing release if present
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+
+          gh release create "$TAG" /tmp/release-assets/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "signal-cli ${TAG} (native)" \
+            --notes "Native GraalVM builds of signal-cli ${VERSION}. Built by CI." \
+            --latest=false
