@@ -275,7 +275,7 @@ echo ""
 
 # Delete existing release if present (allows re-releases)
 echo "==> Deleting existing release for $TAG (if any)..."
-gh release delete "$TAG" --yes 2>/dev/null || true
+gh release delete "$TAG" --repo "$REPO" --yes 2>/dev/null || true
 
 # Also delete the git tag if it exists remotely, so gh release create can recreate it
 git tag -d "$TAG" 2>/dev/null || true
@@ -284,10 +284,11 @@ git push origin ":refs/tags/$TAG" 2>/dev/null || true
 echo "==> Uploading artifacts and creating release..."
 gh release create "$TAG" \
   "$RELEASE_DIR"/*.tar.gz \
+  --repo "$REPO" \
   --title "signal-cli ${TAG} (native)" \
   --notes "$RELEASE_NOTES"
 
-RELEASE_URL=$(gh release view "$TAG" --json url -q '.url')
+RELEASE_URL=$(gh release view "$TAG" --repo "$REPO" --json url -q '.url')
 
 echo ""
 echo "======================================"
