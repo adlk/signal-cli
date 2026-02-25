@@ -1,0 +1,52 @@
+# Multi-stage Dockerfile to build signal-cli as a GraalVM native image for Linux x64.
+#
+# Stage 1 — builder: compiles signal-cli from source into a native binary.
+# Stage 2 — packager: creates a distributable tarball with the binary and metadata.
+#
+# Usage:
+#   docker build -f Dockerfile.native-build --build-arg VERSION=0.14.0 -t signal-cli-native-build .
+#   docker run --rm -v /tmp/output:/output signal-cli-native-build
+
+# ──────────────────────────────────────────────────────────────────────
+# Stage 1: Build signal-cli native image
+# ──────────────────────────────────────────────────────────────────────
+FROM ghcr.io/graalvm/graalvm-community:25 AS builder
+
+# Install build utilities required by Gradle and native-image
+RUN microdnf install -y findutils tar gzip && microdnf clean all
+
+WORKDIR /build
+
+# Copy the full source tree
+COPY . .
+
+# Build the Java distribution first
+RUN ./gradlew installDist --no-daemon
+
+# Compile to native image
+RUN ./gradlew nativeCompile --no-daemon
+
+# Smoke test — the binary should print its version and exit 0
+RUN build/native/nativeCompile/signal-cli --version
+
+# ──────────────────────────────────────────────────────────────────────
+# Stage 2: Package the binary into a tarball
+# ──────────────────────────────────────────────────────────────────────
+FROM debian:bookworm-slim AS packager
+
+ARG VERSION=unknown
+
+# Prepare package layout
+RUN mkdir -p /package/bin
+
+COPY --from=builder /build/build/native/nativeCompile/signal-cli /package/bin/signal-cli
+
+# Generate build metadata
+RUN printf '{\n  "signal_cli_version": "%s",\n  "platform": "linux",\n  "arch": "x64",\n  "build_type": "graalvm-native",\n  "build_date": "%s"\n}\n' \
+  "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /package/BUILD_INFO.json
+
+# Create the distributable tarball
+RUN tar czf /signal-cli-native.tar.gz -C /package .
+
+# Default action: copy tarball to the /output volume
+CMD cp /signal-cli-native.tar.gz /output/
