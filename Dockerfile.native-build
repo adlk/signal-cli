@@ -1,5 +1,9 @@
 # Multi-stage Dockerfile to build signal-cli as a GraalVM native image for Linux x64.
 #
+# Uses Ubuntu 22.04 + GraalVM CE 25 to avoid x86-64-v3 CPU requirements
+# (Oracle Linux 9's glibc needs v3, which QEMU on Apple Silicon can't emulate.
+#  Ubuntu 22.04's glibc is v2-safe, and the GraalVM JDK binary runs fine on it).
+#
 # Stage 1 — builder: compiles signal-cli from source into a native binary.
 # Stage 2 — packager: creates a distributable tarball with the binary and metadata.
 #
@@ -10,10 +14,24 @@
 # ──────────────────────────────────────────────────────────────────────
 # Stage 1: Build signal-cli native image
 # ──────────────────────────────────────────────────────────────────────
-FROM ghcr.io/graalvm/graalvm-community:25 AS builder
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
 
 # Install build utilities required by Gradle and native-image
-RUN microdnf install -y findutils tar gzip git && microdnf clean all
+RUN apt-get update && apt-get install -y \
+    curl tar gzip git findutils build-essential zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install GraalVM CE 25 (JDK 25 required by signal-cli; Ubuntu glibc is v2-safe under QEMU)
+ENV GRAALVM_VERSION=25.0.2
+ENV JAVA_HOME=/opt/graalvm
+ENV GRAALVM_HOME=/opt/graalvm
+ENV PATH=$JAVA_HOME/bin:$PATH
+
+RUN curl -sL "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-${GRAALVM_VERSION}/graalvm-community-jdk-${GRAALVM_VERSION}_linux-x64_bin.tar.gz" \
+    | tar xz -C /opt \
+    && mv /opt/graalvm-community-* /opt/graalvm
 
 WORKDIR /build
 
